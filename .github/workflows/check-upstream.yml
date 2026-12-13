@@ -1,0 +1,170 @@
+name: Check Upstream Updates
+
+on:
+  schedule:
+    # 每周一北京时间 04:00 (周日 20:00 UTC) 自动检查一次上游提交
+    - cron: "0 20 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅检查上游更新并输出结果，不触发实际编译"
+        required: false
+        type: boolean
+        default: false
+      force_build:
+        description: "即使上游无新提交，也强制触发编译"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Check Upstream Commits
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.compare.outputs.should_build }}
+      change_reason: ${{ steps.compare.outputs.change_reason }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Query upstream HEAD commits and compare state
+        id: compare
+        env:
+          FORCE_BUILD: ${{ inputs.force_build || false }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          set -a
+          source config/myron.env
+          set +a
+
+          query_sha() {
+            local url="$1" branch="$2"
+            git ls-remote "$url" "refs/heads/${branch}" | awk '{print $1}' | head -n1 || true
+          }
+
+          MANIFEST_URL="https://android.googlesource.com/kernel/manifest"
+          GKI_BRANCH="common-${ANDROID_VERSION}-${KERNEL_VERSION}-${OS_PATCH_LEVEL}"
+          GKI_SHA="$(query_sha "$MANIFEST_URL" "$GKI_BRANCH")"
+          if [ -z "$GKI_SHA" ]; then
+            GKI_BRANCH="deprecated/${GKI_BRANCH}"
+            GKI_SHA="$(query_sha "$MANIFEST_URL" "$GKI_BRANCH")"
+          fi
+          if [ -z "$GKI_SHA" ]; then
+            echo "::error::Failed to resolve GKI manifest SHA for ${OS_PATCH_LEVEL}"
+            exit 1
+          fi
+
+          KSU_SHA="$(query_sha "$KSU_REPO" "$KSU_BRANCH")"
+          if [ -z "$KSU_SHA" ]; then
+            echo "::error::Failed to resolve KernelSU SHA for ${KSU_BRANCH}"
+            exit 1
+          fi
+
+          SUSFS_SHA=""
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            SUSFS_SHA="$(query_sha "$SUSFS_REPO" "$SUSFS_BRANCH")"
+            if [ -z "$SUSFS_SHA" ]; then
+              echo "::error::Failed to resolve susfs4ksu SHA for ${SUSFS_BRANCH}"
+              exit 1
+            fi
+          fi
+
+          BBG_SHA=""
+          if [ "$ENABLE_BBG" = "true" ]; then
+            BBG_SHA="$(query_sha "$BBG_REPO" "$BBG_BRANCH")"
+            if [ -z "$BBG_SHA" ]; then
+              echo "::error::Failed to resolve Baseband-guard SHA for ${BBG_BRANCH}"
+              exit 1
+            fi
+          fi
+
+          export GKI_BRANCH GKI_SHA KSU_BRANCH KSU_SHA SUSFS_BRANCH SUSFS_SHA BBG_BRANCH BBG_SHA
+          export ENABLE_SUSFS ENABLE_BBG
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          state_path = Path("upstream-state.json")
+          state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+          prev = state.get("upstreams", {})
+
+          checks = [
+              ("gki_manifest", os.environ["GKI_BRANCH"], os.environ["GKI_SHA"], True),
+              ("kernelsu", os.environ["KSU_BRANCH"], os.environ["KSU_SHA"], True),
+              ("susfs4ksu", os.environ["SUSFS_BRANCH"], os.environ["SUSFS_SHA"], os.environ["ENABLE_SUSFS"] == "true"),
+              ("baseband_guard", os.environ["BBG_BRANCH"], os.environ["BBG_SHA"], os.environ["ENABLE_BBG"] == "true"),
+          ]
+
+          changes = []
+          rows = []
+          for name, branch, cur_sha, enabled in checks:
+              if not enabled:
+                  rows.append(f"| `{name}` | `{branch}` | - | - | ⏭️ Disabled |")
+                  continue
+              old_sha = prev.get(name, {}).get("sha", "")
+              old_branch = prev.get(name, {}).get("branch", "")
+              changed = (old_sha != cur_sha) or (old_branch != branch)
+              if changed:
+                  changes.append(f"{name}:{cur_sha[:8]}")
+                  status = "🆕 Updated"
+              else:
+                  status = "✅ Up to date"
+              rows.append(
+                  f"| `{name}` | `{branch}` | `{old_sha[:12] or 'none'}` | `{cur_sha[:12]}` | {status} |"
+              )
+
+          force_build = os.environ.get("FORCE_BUILD", "false").lower() == "true"
+          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+          if force_build:
+              should_build = "true"
+              reason = "manual-force-build"
+          elif changes:
+              should_build = "true"
+              reason = "upstream-changed: " + ", ".join(changes)
+          else:
+              should_build = "false"
+              reason = "no-upstream-changes"
+
+          summary = [
+              "## Myron GKI Upstream Check",
+              "",
+              "| Component | Branch | Last Built | Remote HEAD | Status |",
+              "| --- | --- | --- | --- | --- |",
+              *rows,
+              "",
+              f"- **Should build**: `{should_build}`",
+              f"- **Dry run**: `{dry_run}`",
+              f"- **Reason**: `{reason}`",
+          ]
+          summary_text = "\n".join(summary) + "\n"
+          print(summary_text)
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary_text)
+
+          gh_output = os.environ["GITHUB_OUTPUT"]
+          with open(gh_output, "a", encoding="utf-8") as fh:
+              fh.write(f"should_build={should_build}\n")
+              fh.write(f"change_reason={reason}\n")
+          PY
+
+  build:
+    name: Trigger Kernel Build
+    needs: check
+    if: ${{ needs.check.outputs.should_build == 'true' && inputs.dry_run != true }}
+    uses: ./.github/workflows/build.yml
+    with:
+      reason: ${{ needs.check.outputs.change_reason }}
+      publish_release: true
+      update_state: true

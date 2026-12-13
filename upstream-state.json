@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "last_build_utc": "",
+  "last_release_tag": "",
+  "kernel_release": "",
+  "ksu_version": "",
+  "susfs_version": "",
+  "upstreams": {
+    "gki_manifest": {
+      "branch": "common-android16-6.12-2026-03",
+      "sha": ""
+    },
+    "kernelsu": {
+      "branch": "main",
+      "sha": ""
+    },
+    "susfs4ksu": {
+      "branch": "gki-android16-6.12",
+      "sha": ""
+    },
+    "baseband_guard": {
+      "branch": "main",
+      "sha": ""
+    }
+  }
+}

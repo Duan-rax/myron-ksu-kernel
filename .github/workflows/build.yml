@@ -1,0 +1,395 @@
+name: Build Myron GKI Kernel
+
+on:
+  workflow_call:
+    inputs:
+      reason:
+        description: "Trigger reason shown in release notes"
+        required: false
+        type: string
+        default: "upstream-sync"
+      publish_release:
+        description: "Publish GitHub Release on success"
+        required: false
+        type: boolean
+        default: true
+      update_state:
+        description: "Commit updated upstream-state.json on success"
+        required: false
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      os_patch_level:
+        description: "覆盖 GKI 月度分支 (留空使用 config/myron.env，例如 2026-03)"
+        required: false
+        type: string
+        default: ""
+      kernel_localversion:
+        description: "覆盖内核版本后缀 (留空使用 config/myron.env；填 auto 自动生成标准 GKI 后缀)"
+        required: false
+        type: string
+        default: ""
+      build_timestamp:
+        description: "覆盖构建时间 (留空使用 config/myron.env；填 now 使用当前 UTC 时间)"
+        required: false
+        type: string
+        default: ""
+      publish_release:
+        description: "编译并通过验证后发布 GitHub Release"
+        required: false
+        type: boolean
+        default: true
+      update_state:
+        description: "编译并通过验证后回写 upstream-state.json"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: myron-kernel-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build GKI 6.12 (Official KSU + SuSFS + BBG)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout myron-ksu-kernel
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          fetch-depth: 0
+
+      - name: Load config and resolve overrides
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -a
+          source "$GITHUB_WORKSPACE/repo/config/myron.env"
+          set +a
+
+          OS_PL="${{ inputs.os_patch_level }}"
+          [ -n "$OS_PL" ] && OS_PATCH_LEVEL="$OS_PL"
+
+          IN_LV="${{ inputs.kernel_localversion }}"
+          if [ "$IN_LV" = "auto" ]; then
+            KERNEL_LOCALVERSION=""
+          elif [ -n "$IN_LV" ]; then
+            KERNEL_LOCALVERSION="$IN_LV"
+          fi
+
+          IN_TS="${{ inputs.build_timestamp }}"
+          if [ "$IN_TS" = "now" ]; then
+            KBUILD_BUILD_TIMESTAMP=""
+          elif [ -n "$IN_TS" ]; then
+            KBUILD_BUILD_TIMESTAMP="$IN_TS"
+          fi
+
+          {
+            echo "ANDROID_VERSION=${ANDROID_VERSION}"
+            echo "KERNEL_VERSION=${KERNEL_VERSION}"
+            echo "OS_PATCH_LEVEL=${OS_PATCH_LEVEL}"
+            echo "KSU_REPO=${KSU_REPO}"
+            echo "KSU_BRANCH=${KSU_BRANCH}"
+            echo "SUSFS_REPO=${SUSFS_REPO}"
+            echo "SUSFS_BRANCH=${SUSFS_BRANCH}"
+            echo "BBG_REPO=${BBG_REPO}"
+            echo "BBG_BRANCH=${BBG_BRANCH}"
+            echo "ANYKERNEL3_REPO=${ANYKERNEL3_REPO}"
+            echo "ANYKERNEL3_BRANCH=${ANYKERNEL3_BRANCH}"
+            echo "ENABLE_SUSFS=${ENABLE_SUSFS}"
+            echo "ENABLE_BBG=${ENABLE_BBG}"
+            echo "ENABLE_NETWORKING=${ENABLE_NETWORKING}"
+            echo "LTO=${LTO}"
+            echo "OVERRIDE_OS_PATCH_LEVEL=${OS_PATCH_LEVEL}"
+            echo "OVERRIDE_KERNEL_LOCALVERSION=${KERNEL_LOCALVERSION}"
+            echo "OVERRIDE_BUILD_TIMESTAMP=${KBUILD_BUILD_TIMESTAMP}"
+            echo "KERNEL_ROOT=${RUNNER_TEMP}/kernel"
+            echo "DEPS_DIR=${RUNNER_TEMP}/deps"
+            echo "RELEASE_DIR=${RUNNER_TEMP}/release"
+          } >> "$GITHUB_ENV"
+
+          echo "Resolved config:"
+          echo "  GKI: ${ANDROID_VERSION}-${KERNEL_VERSION}-${OS_PATCH_LEVEL}"
+          echo "  KSU: ${KSU_BRANCH} | SuSFS: ${ENABLE_SUSFS} (${SUSFS_BRANCH}) | BBG: ${ENABLE_BBG} | Net: ${ENABLE_NETWORKING}"
+          echo "  Localversion: ${KERNEL_LOCALVERSION:-<auto>}"
+          echo "  Timestamp: ${KBUILD_BUILD_TIMESTAMP:-<now>}"
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/*chrome* 2>/dev/null || true
+          for attempt in 1 2 3; do
+            if sudo apt-get update; then break; fi
+            sudo apt-get clean || true
+            sleep "$attempt"
+          done
+          sudo apt-get install -y \
+            ccache python3 git curl wget build-essential \
+            libssl-dev bison flex libelf-dev dwarves zip unzip perl
+
+      - name: Configure Git and install repo tool
+        run: |
+          set -euo pipefail
+          git config --global user.name "myron-ksu-bot"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global color.ui false
+
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.local/bin/repo"
+          chmod +x "$HOME/.local/bin/repo"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Sync GKI kernel source
+        run: |
+          set -euo pipefail
+          MANIFEST_URL="https://android.googlesource.com/kernel/manifest"
+          TARGET_BRANCH="common-${ANDROID_VERSION}-${KERNEL_VERSION}-${OS_PATCH_LEVEL}"
+          DEPRECATED_BRANCH="deprecated/${TARGET_BRANCH}"
+
+          BRANCH_SHA="$(git ls-remote "$MANIFEST_URL" "refs/heads/${TARGET_BRANCH}" | awk '{print $1}' | head -n1 || true)"
+          if [ -z "$BRANCH_SHA" ]; then
+            echo "[INFO] ${TARGET_BRANCH} not found, checking ${DEPRECATED_BRANCH}..."
+            BRANCH_SHA="$(git ls-remote "$MANIFEST_URL" "refs/heads/${DEPRECATED_BRANCH}" | awk '{print $1}' | head -n1 || true)"
+            if [ -z "$BRANCH_SHA" ]; then
+              echo "::error::GKI manifest branch not found: ${TARGET_BRANCH} (nor ${DEPRECATED_BRANCH})"
+              exit 1
+            fi
+            TARGET_BRANCH="$DEPRECATED_BRANCH"
+          fi
+
+          echo "GKI_MANIFEST_BRANCH=${TARGET_BRANCH}" >> "$GITHUB_ENV"
+          echo "GKI_MANIFEST_SHA=${BRANCH_SHA}" >> "$GITHUB_ENV"
+          echo "[INFO] Syncing GKI manifest branch=${TARGET_BRANCH} sha=${BRANCH_SHA}"
+
+          mkdir -p "$KERNEL_ROOT"
+          cd "$KERNEL_ROOT"
+          repo init --depth=1 -u "$MANIFEST_URL" -b "$TARGET_BRANCH" --repo-rev=v2.16
+          repo sync -c --no-tags --no-clone-bundle --force-sync -j"$(nproc)"
+
+      - name: Clone SuSFS and AnyKernel3
+        run: |
+          set -euo pipefail
+          mkdir -p "$DEPS_DIR"
+
+          clone_retry() {
+            local url="$1" branch="$2" dest="$3"
+            for attempt in 1 2 3; do
+              rm -rf "$dest"
+              if git clone --depth=1 --branch "$branch" "$url" "$dest"; then
+                return 0
+              fi
+              echo "::warning::git clone retry ${attempt}/3: $url ($branch)"
+              sleep "$((attempt * 3))"
+            done
+            echo "::error::git clone failed: $url ($branch)"
+            return 1
+          }
+
+          clone_retry "$ANYKERNEL3_REPO" "$ANYKERNEL3_BRANCH" "$DEPS_DIR/AnyKernel3"
+          rm -rf "$DEPS_DIR/AnyKernel3/.git"
+
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            clone_retry "$SUSFS_REPO" "$SUSFS_BRANCH" "$DEPS_DIR/susfs4ksu"
+          fi
+
+      - name: Patch and configure kernel
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/repo/scripts/patch_kernel.sh" \
+            "$KERNEL_ROOT" \
+            "$GITHUB_WORKSPACE/repo" \
+            "$DEPS_DIR"
+
+      - name: Build kernel with Kleaf/Bazel
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -euo pipefail
+          BAZEL_DISK_CACHE="${RUNNER_TEMP}/bazel-disk"
+          mkdir -p "$BAZEL_DISK_CACHE"
+
+          FRAG="common/arch/arm64/configs/ksu.fragment"
+          FRAG_FLAG=""
+          if [ -s "$FRAG" ]; then
+            FRAG_FLAG="--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment"
+          fi
+
+          tools/bazel build \
+            --disk_cache="$BAZEL_DISK_CACHE" \
+            --config=fast \
+            --lto="${LTO}" \
+            $FRAG_FLAG \
+            //common:kernel_aarch64_dist
+
+          ls -lh bazel-bin/common/kernel_aarch64/Image
+
+      - name: Verify built Image (Quality Gate)
+        id: verify
+        run: |
+          set -euo pipefail
+          IMAGE_PATH="$KERNEL_ROOT/bazel-bin/common/kernel_aarch64/Image"
+          python3 "$GITHUB_WORKSPACE/repo/scripts/verify_image.py" \
+            "$IMAGE_PATH" \
+            --expect-localversion="${EFFECTIVE_LOCALVERSION:-}" \
+            --expect-timestamp="${EFFECTIVE_TIMESTAMP:-}" \
+            --expect-susfs="${ENABLE_SUSFS}" \
+            --expect-bbg="${ENABLE_BBG}" \
+            --expect-bbr="${ENABLE_NETWORKING}" \
+            --github-output="$GITHUB_OUTPUT"
+
+      - name: Package AnyKernel3 and raw Image
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir -p "$RELEASE_DIR"
+          IMAGE_PATH="$KERNEL_ROOT/bazel-bin/common/kernel_aarch64/Image"
+          KERNEL_REL="${{ steps.verify.outputs.kernel_release }}"
+          SAFE_REL="$(echo "${KERNEL_REL:-${ANDROID_VERSION}-${KERNEL_VERSION}}" | tr -cd 'A-Za-z0-9._-')"
+          DATE_TAG="$(date -u +'%Y%m%d')"
+          RELEASE_TAG="myron-${DATE_TAG}-ksu${KSU_VERSION}"
+          AK3_NAME="myron-${SAFE_REL}-ksu${KSU_VERSION}-AnyKernel3.zip"
+
+          cp "$IMAGE_PATH" "$RELEASE_DIR/Image"
+          cp "$IMAGE_PATH" "$DEPS_DIR/AnyKernel3/Image"
+          (
+            cd "$DEPS_DIR/AnyKernel3"
+            zip -r9 "$RELEASE_DIR/$AK3_NAME" ./*
+          )
+
+          (
+            cd "$RELEASE_DIR"
+            sha256sum "$AK3_NAME" Image > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "ak3_name=${AK3_NAME}"
+            echo "build_utc=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.release_tag }}
+          path: ${{ env.RELEASE_DIR }}
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.pack.outputs.release_tag }}"
+          # Avoid tag collision if built multiple times on the same UTC date
+          if git -C "$GITHUB_WORKSPACE/repo" rev-parse "refs/tags/${TAG}" >/dev/null 2>&1 || \
+             gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            TAG="${TAG}-r${{ github.run_number }}"
+          fi
+          echo "FINAL_RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## Myron GKI 6.12 Kernel Release (\`${TAG}\`)
+
+          - **内核横幅**: \`${{ steps.verify.outputs.kernel_banner }}\`
+          - **触发原因**: \`${{ inputs.reason || github.event_name }}\`
+          - **构建时间 (UTC)**: \`${{ steps.pack.outputs.build_utc }}\`
+
+          ### 上游源码版本
+          | 组件 | 分支 | 版本 / Commit |
+          | --- | --- | --- |
+          | GKI Manifest | \`${GKI_MANIFEST_BRANCH}\` | \`${GKI_MANIFEST_SHA:0:12}\` |
+          | Official KernelSU | \`${KSU_BRANCH}\` | \`${KSU_VERSION}\` (\`${KSU_SHA:0:12}\`) |
+          | SuSFS | \`${SUSFS_BRANCH}\` | \`${SUSFS_VERSION}\` (\`${SUSFS_SHA:0:12}\`) |
+          | Baseband-guard | \`${BBG_BRANCH}\` | \`${BBG_SHA:0:12}\` |
+          | 网络优化 | BBR + IPSet + IPv6 NAT | \`${ENABLE_NETWORKING}\` |
+
+          ### 自动化校验结果
+          - ARM64 Image 头部与大小校验：通过
+          - \`exports protected symbol\` 检查：无（避免原厂 \`rfkill.ko\` / Wi-Fi / 蓝牙 / 音频 / 马达模块加载失败）
+          - KernelSU / SuSFS / Baseband-guard / BBR 符号检查：通过
+
+          ### 刷入方式
+          1. **推荐（HyperOS & 类原生通用）**：直接使用 Kernel Flasher / Horizon Kernel Flasher 等工具刷入 \`${{ steps.pack.outputs.ak3_name }}\`（保持原厂 \`init_boot\` 不动）。
+          2. **手动打包 \`boot.img\`**：使用本仓库 \`scripts/repack_boot.sh\` 配合官方原厂 \`boot.img\` 与 \`Image\` 打包（自动处理 GKI 6.12 \`kernel_dtb\` 误拆分问题），再用 \`fastboot flash boot_a/boot_b\` 刷入。
+
+          ### SHA256 校验值
+          \`\`\`
+          $(cat "$RELEASE_DIR/SHA256SUMS.txt")
+          \`\`\`
+          EOF
+
+          gh release create "$TAG" \
+            "$RELEASE_DIR/${{ steps.pack.outputs.ak3_name }}" \
+            "$RELEASE_DIR/Image" \
+            "$RELEASE_DIR/SHA256SUMS.txt" \
+            --repo "${{ github.repository }}" \
+            --title "Myron GKI 6.12 | KSU ${KSU_VERSION} | SuSFS ${SUSFS_VERSION} (${TAG})" \
+            --notes-file "$NOTES_FILE"
+
+      - name: Update upstream-state.json
+        if: ${{ inputs.update_state != false }}
+        working-directory: repo
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          state_path = Path("upstream-state.json")
+          data = {
+              "schema_version": 1,
+              "last_build_utc": os.environ["BUILD_UTC"],
+              "last_release_tag": os.environ.get("FINAL_RELEASE_TAG") or os.environ["RELEASE_TAG"],
+              "kernel_release": os.environ["KERNEL_RELEASE"],
+              "ksu_version": os.environ["KSU_VERSION"],
+              "susfs_version": os.environ["SUSFS_VERSION"],
+              "upstreams": {
+                  "gki_manifest": {
+                      "branch": os.environ["GKI_MANIFEST_BRANCH"],
+                      "sha": os.environ["GKI_MANIFEST_SHA"],
+                  },
+                  "kernelsu": {
+                      "branch": os.environ["KSU_BRANCH"],
+                      "sha": os.environ["KSU_SHA"],
+                  },
+                  "susfs4ksu": {
+                      "branch": os.environ["SUSFS_BRANCH"],
+                      "sha": os.environ.get("SUSFS_SHA", ""),
+                  },
+                  "baseband_guard": {
+                      "branch": os.environ["BBG_BRANCH"],
+                      "sha": os.environ.get("BBG_SHA", ""),
+                  },
+              },
+          }
+          state_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          PY
+
+          if ! git diff --quiet upstream-state.json; then
+            git add upstream-state.json
+            git commit -m "chore(state): record build ${FINAL_RELEASE_TAG:-${{ steps.pack.outputs.release_tag }}} [skip ci]"
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}"
+          else
+            echo "[INFO] upstream-state.json unchanged, skipping commit."
+          fi
+        env:
+          BUILD_UTC: ${{ steps.pack.outputs.build_utc }}
+          RELEASE_TAG: ${{ steps.pack.outputs.release_tag }}
+          KERNEL_RELEASE: ${{ steps.verify.outputs.kernel_release }}

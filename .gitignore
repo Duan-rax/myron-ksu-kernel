@@ -1,0 +1,15 @@
+# Local build / repack artifacts
+*.img
+*.zip
+Image
+Image.gz
+Image.lz4
+kernel_dtb
+ramdisk.cpio
+dtb
+out/
+work/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
