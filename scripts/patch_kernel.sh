@@ -177,7 +177,7 @@ if task_mmu.exists():
         new_gather = (
             "\tdo {\n"
             "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
-            "\t\tif (!vma->vm_file || !SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+            "\t\tif (!vma->vm_file || !(SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))))\n"
             "#endif\n"
             "\t\t\tsmap_gather_stats(vma, &mss, 0);\n"
             "\t\tlast_vma_end = vma->vm_end;"
@@ -194,7 +194,7 @@ if task_mmu.exists():
             new_case12 = (
                 "\t\t\tif (vma->vm_start >= last_vma_end) {\n"
                 "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
-                "\t\t\t\tif (!vma->vm_file || !SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                "\t\t\t\tif (!vma->vm_file || !(SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))))\n"
                 "#endif\n"
                 "\t\t\t\t\tsmap_gather_stats(vma, &mss, 0);\n"
                 "\t\t\t\tlast_vma_end = vma->vm_end;\n"
@@ -211,7 +211,7 @@ if task_mmu.exists():
             new_case4 = (
                 "\t\t\tif (vma->vm_end > last_vma_end) {\n"
                 "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
-                "\t\t\t\tif (!vma->vm_file || !SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                "\t\t\t\tif (!vma->vm_file || !(SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))))\n"
                 "#endif\n"
                 "\t\t\t\t\tsmap_gather_stats(vma, &mss, last_vma_end);\n"
                 "\t\t\t\tlast_vma_end = vma->vm_end;\n"
