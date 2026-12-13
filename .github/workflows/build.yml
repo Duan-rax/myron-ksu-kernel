@@ -67,7 +67,7 @@ jobs:
           df -h
 
       - name: Checkout myron-ksu-kernel
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: repo
           fetch-depth: 0
@@ -113,6 +113,7 @@ jobs:
             echo "ENABLE_BBG=${ENABLE_BBG}"
             echo "ENABLE_NETWORKING=${ENABLE_NETWORKING}"
             echo "LTO=${LTO}"
+            echo "KEEP_RELEASES=${KEEP_RELEASES:-6}"
             echo "OVERRIDE_OS_PATCH_LEVEL=${OS_PATCH_LEVEL}"
             echo "OVERRIDE_KERNEL_LOCALVERSION=${KERNEL_LOCALVERSION}"
             echo "OVERRIDE_BUILD_TIMESTAMP=${KBUILD_BUILD_TIMESTAMP}"
@@ -262,6 +263,7 @@ jobs:
           AK3_NAME="myron-${SAFE_REL}-ksu${KSU_VERSION}-AnyKernel3.zip"
 
           cp "$IMAGE_PATH" "$RELEASE_DIR/Image"
+          cp "$KERNEL_ROOT/common/arch/arm64/configs/ksu.fragment" "$RELEASE_DIR/ksu.fragment"
           cp "$IMAGE_PATH" "$DEPS_DIR/AnyKernel3/Image"
           (
             cd "$DEPS_DIR/AnyKernel3"
@@ -270,7 +272,7 @@ jobs:
 
           (
             cd "$RELEASE_DIR"
-            sha256sum "$AK3_NAME" Image > SHA256SUMS.txt
+            sha256sum "$AK3_NAME" Image ksu.fragment > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
@@ -281,7 +283,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.pack.outputs.release_tag }}
           path: ${{ env.RELEASE_DIR }}
@@ -331,15 +333,55 @@ jobs:
           \`\`\`
           $(cat "$RELEASE_DIR/SHA256SUMS.txt")
           \`\`\`
+
+          <details>
+          <summary>展开查看本次实际编译的 ksu.fragment 配置清单</summary>
+
+          \`\`\`ini
+          $(cat "$RELEASE_DIR/ksu.fragment")
+          \`\`\`
+
+          </details>
           EOF
 
           gh release create "$TAG" \
             "$RELEASE_DIR/${{ steps.pack.outputs.ak3_name }}" \
             "$RELEASE_DIR/Image" \
+            "$RELEASE_DIR/ksu.fragment" \
             "$RELEASE_DIR/SHA256SUMS.txt" \
             --repo "${{ github.repository }}" \
             --title "Myron GKI 6.12 | KSU ${KSU_VERSION} | SuSFS ${SUSFS_VERSION} (${TAG})" \
             --notes-file "$NOTES_FILE"
+
+      - name: Prune old auto Releases
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          KEEP="${KEEP_RELEASES:-6}"
+          if ! [[ "$KEEP" =~ ^[0-9]+$ ]] || [ "$KEEP" -le 0 ]; then
+            echo "[INFO] KEEP_RELEASES=${KEEP}, skipping release cleanup."
+            exit 0
+          fi
+
+          # Only prune auto-generated myron-* releases; manual tags are preserved
+          mapfile -t TAGS < <(
+            gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,createdAt \
+              --jq 'sort_by(.createdAt) | reverse | .[].tagName | select(startswith("myron-"))'
+          )
+
+          TOTAL="${#TAGS[@]}"
+          echo "[INFO] Found ${TOTAL} auto myron-* releases (keeping latest ${KEEP})."
+          if [ "$TOTAL" -le "$KEEP" ]; then
+            exit 0
+          fi
+
+          for ((i = KEEP; i < TOTAL; i++)); do
+            OLD_TAG="${TAGS[$i]}"
+            echo "[CLEANUP] Deleting old release & tag: ${OLD_TAG}"
+            gh release delete "$OLD_TAG" --repo "${{ github.repository }}" --yes --cleanup-tag || true
+          done
 
       - name: Update upstream-state.json
         if: ${{ inputs.update_state != false }}

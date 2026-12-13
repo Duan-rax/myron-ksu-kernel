@@ -134,26 +134,60 @@ if [ "$ENABLE_SUSFS" = "true" ]; then
   # Run Official KSU + SuSFS 6.12 compatibility normalizer & strict validator
   python3 "$SCRIPT_DIR/fix_official_susfs_compat.py" "$KERNEL_ROOT"
 
-  # Enable all SuSFS config symbols
-  for sym in \
-    CONFIG_KSU_SUSFS \
-    CONFIG_KSU_SUSFS_SUS_PATH \
-    CONFIG_KSU_SUSFS_SUS_MOUNT \
-    CONFIG_KSU_SUSFS_SUS_KSTAT \
-    CONFIG_KSU_SUSFS_SPOOF_UNAME \
-    CONFIG_KSU_SUSFS_ENABLE_LOG \
-    CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
-    CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-    CONFIG_KSU_SUSFS_OPEN_REDIRECT \
-    CONFIG_KSU_SUSFS_SUS_MAP; do
-    set_config_y "$sym"
-  done
+  # Auto-discover and enable all boolean KSU_SUSFS* Kconfig symbols (excluding DEBUG)
+  # so future upstream SuSFS features are automatically compiled in without editing scripts.
+  python3 - "$KERNEL_ROOT/common/drivers/kernelsu/Kconfig" "$DEFCONFIG" <<'PY'
+from pathlib import Path
+import re
+import sys
 
-  # Enable priority UID filter if defined by current SuSFS Kconfig (e.g. SuSFS v2.4+)
-  if grep -Eq '^[[:space:]]*(menu)?config[[:space:]]+KSU_SUSFS_PRIORITY_UID_FILTER\b' "$KERNEL_ROOT/common/drivers/kernelsu/Kconfig"; then
-    echo "[INFO] Enabling CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
-    set_config_y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-  fi
+kconfig_path = Path(sys.argv[1])
+defconfig_path = Path(sys.argv[2])
+
+kconfig_text = kconfig_path.read_text(encoding="utf-8")
+
+# Parse each config/menuconfig block in Kconfig
+blocks = re.split(r"(?m)^(?=(?:menu)?config[ \t]+)", kconfig_text)
+susfs_bool_symbols = []
+for block in blocks:
+    header = re.match(r"^(?:menu)?config[ \t]+(KSU_SUSFS[A-Za-z0-9_]*)\b", block)
+    if not header:
+        continue
+    sym = header.group(1)
+    if "DEBUG" in sym.upper():
+        print(f"[INFO] Skipping debug SUSFS symbol: CONFIG_{sym}")
+        continue
+    # Only auto-enable boolean/tristate toggles (skip string/int/hex prompts)
+    if re.search(r"(?m)^[ \t]+(?:bool|def_bool|tristate)\b", block):
+        susfs_bool_symbols.append(sym)
+
+# Guarantee baseline symbols are always included even if Kconfig structure changes
+baseline = [
+    "KSU_SUSFS",
+    "KSU_SUSFS_SUS_PATH",
+    "KSU_SUSFS_SUS_MOUNT",
+    "KSU_SUSFS_SUS_KSTAT",
+    "KSU_SUSFS_SPOOF_UNAME",
+    "KSU_SUSFS_ENABLE_LOG",
+    "KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS",
+    "KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG",
+    "KSU_SUSFS_OPEN_REDIRECT",
+    "KSU_SUSFS_SUS_MAP",
+]
+ordered = []
+for sym in baseline + susfs_bool_symbols:
+    if sym not in ordered:
+        ordered.append(sym)
+
+lines = defconfig_path.read_text(encoding="utf-8").splitlines()
+for sym in ordered:
+    cfg = f"CONFIG_{sym}"
+    lines = [ln for ln in lines if not ln.startswith(f"{cfg}=") and ln != f"# {cfg} is not set"]
+    lines.append(f"{cfg}=y")
+
+defconfig_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+print(f"[INFO] Auto-enabled {len(ordered)} SUSFS Kconfig symbols: {', '.join('CONFIG_' + s for s in ordered)}")
+PY
 else
   echo "=== [2/7] SuSFS disabled, skipping ==="
 fi

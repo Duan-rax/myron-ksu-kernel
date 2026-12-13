@@ -9,7 +9,7 @@
 | --- | --- | --- |
 | GKI 基础内核 | `android.googlesource.com/kernel/manifest` | `common-android16-6.12-2026-03` |
 | Root 方案 | `tiann/KernelSU` (`main`) | 官方最新版，自动计算 `KSU_VERSION` |
-| 隐藏框架 | `simonpunk/susfs4ksu` (`gki-android16-6.12`) | 全套 SuSFS 特性 + `PRIORITY_UID_FILTER` + 6.12 官方兼容自动修复 |
+| 隐藏框架 | `simonpunk/susfs4ksu` (`gki-android16-6.12`) | 自动扫描并启用 Kconfig 中全部非 Debug 的 `CONFIG_KSU_SUSFS_*` 开关 + 6.12 官方兼容自动修复 |
 | 基带保护 | `vc-teahouse/Baseband-guard` (`main`) | 启用 `CONFIG_BBG=y` 并注入 LSM 顺序 |
 | 网络优化 | 内核原生特性 | TCP BBR（默认）+ FQ/FQ_CODEL + IPSet + IPv6 NAT/Masquerade |
 | 关键 6.12 修复 | 内置脚本自动处理 | 强制移除 `protected_module_names_list` 与 `abi_gki_protected_exports`，避免原厂 `rfkill.ko`（Wi-Fi/蓝牙/音频/震动马达）加载失败 |
@@ -22,8 +22,9 @@
    - 只有在编译成功且通过 `scripts/verify_image.py` 强门禁校验后，才会把最新提交 SHA 写回 `upstream-state.json`。若某次编译失败，下次运行会自动重试，不会漏掉更新。
 2. **手动触发编译（`.github/workflows/build.yml`）**
    - 随时可在 GitHub Actions 页面点击 **Run workflow** 手动编译，并支持临时覆盖 GKI 月度分支、版本伪装串、构建时间等参数。
-3. **产物强门禁校验（`scripts/verify_image.py`）**
+3. **产物强门禁校验（`scripts/verify_image.py`）与自动清理**
    - 每次编译完成后自动校验 ARM64 魔数、内核横幅、**严禁出现 `exports protected symbol`**、以及 KSU / SuSFS / Baseband-guard / BBR 符号，不通过绝不发布 Release。
+   - Release 随包附带实际编译的 `ksu.fragment` 配置清单快照，并按 `config/myron.env` 中的 `KEEP_RELEASES` 自动保留最近 N 个自动版本（手动 Tag 不会被清理）。
 
 ## 日常维护指南
 
@@ -71,6 +72,7 @@ fastboot reboot
 .
 ├── config/myron.env                     # 设备与内核核心参数配置
 ├── upstream-state.json                  # 上次成功构建的上游 commit 记录（自动维护）
+├── docs/device-setup/                   # 脱敏版手机端 SuSFS / HyperOS 调优模板与迁移备忘
 ├── scripts/
 │   ├── patch_kernel.sh                  # KSU + SuSFS + BBG + 网络 + BUILD.bazel 补丁主脚本
 │   ├── fix_official_susfs_compat.py     # Official KSU main + SuSFS 6.12 源码兼容修复与校验
