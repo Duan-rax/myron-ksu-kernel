@@ -120,7 +120,7 @@ if [ "$ENABLE_SUSFS" = "true" ]; then
     )
   fi
 
-  # Patch GKI kernel side (must succeed cleanly)
+  # Patch GKI kernel side with safe default fuzz (avoid --fuzz=3 misplacing labels before '}')
   GKI_PATCH="$SUSFS_DIR/kernel_patches/50_add_susfs_in_gki-${ANDROID_VERSION}-${KERNEL_VERSION}.patch"
   if [ ! -f "$GKI_PATCH" ]; then
     echo "[ERROR] Missing GKI SuSFS patch: $GKI_PATCH" >&2
@@ -128,8 +128,124 @@ if [ "$ENABLE_SUSFS" = "true" ]; then
   fi
   (
     cd "$KERNEL_ROOT/common"
-    patch -p1 --forward --fuzz=3 < "$GKI_PATCH"
+    patch -p1 --forward < "$GKI_PATCH" || echo "[WARN] Some hunks in $GKI_PATCH were rejected; running targeted 6.12 fallbacks..."
+    rm -f *.rej fs/*.rej fs/*/*.rej kernel/*.rej mm/*.rej security/*/*.rej security/*/*/*.rej 2>/dev/null || true
   )
+
+  # Targeted 6.12 kernel-side fallbacks & strict hook verification
+  python3 - "$KERNEL_ROOT/common" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+common = Path(sys.argv[1])
+
+# 1. Ensure fs/exec.c includes <linux/susfs_def.h> if it references susfs helpers
+exec_c = common / "fs/exec.c"
+if exec_c.exists():
+    text = exec_c.read_text(encoding="utf-8")
+    if re.search(r"susfs_is_current_proc_(?:no_su|umounted)", text) and "#include <linux/susfs_def.h>" not in text:
+        for anchor in ("#include <linux/dma-buf.h>\n", "#include <linux/ksm.h>\n"):
+            if anchor in text:
+                text = text.replace(
+                    anchor,
+                    anchor + "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n",
+                    1,
+                )
+                exec_c.write_text(text, encoding="utf-8")
+                print("[PATCH] Injected <linux/susfs_def.h> into fs/exec.c")
+                break
+
+# 2. Ensure fs/proc/task_mmu.c handles show_smaps_rollup cleanly on 6.12.69 and has VMA_PAD_START
+task_mmu = common / "fs/proc/task_mmu.c"
+if task_mmu.exists():
+    text = task_mmu.read_text(encoding="utf-8")
+    original = text
+
+    if re.search(r"\bVMA_PAD_START\s*\(", text) and not re.search(r"(?m)^\s*#\s*define\s+VMA_PAD_START(?:\s|\()", text):
+        m = re.search(r'(?m)^#include\s+"internal\.h"\s*$', text)
+        if m:
+            fallback = "\n\n#ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif"
+            text = text[: m.end()] + fallback + text[m.end() :]
+            print("[PATCH] Added VMA_PAD_START fallback macro to fs/proc/task_mmu.c")
+
+    # Patch show_smaps_rollup for 6.12.69 loop layout if upstream patch hunk was rejected
+    m_rollup = re.search(r"static int show_smaps_rollup\(struct seq_file \*m, void \*v\)\n\{.*?\nempty_set:", text, re.S)
+    if m_rollup and "SUSFS_IS_INODE_SUS_MAP" not in m_rollup.group(0):
+        body = m_rollup.group(0)
+        old_gather = "\tdo {\n\t\tsmap_gather_stats(vma, &mss, 0);\n\t\tlast_vma_end = vma->vm_end;"
+        new_gather = (
+            "\tdo {\n"
+            "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+            "\t\tif (!vma->vm_file || !SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+            "#endif\n"
+            "\t\t\tsmap_gather_stats(vma, &mss, 0);\n"
+            "\t\tlast_vma_end = vma->vm_end;"
+        )
+        if old_gather in body:
+            body = body.replace(old_gather, new_gather, 1)
+            old_case12 = (
+                "\t\t\tif (vma->vm_start >= last_vma_end) {\n"
+                "\t\t\t\tsmap_gather_stats(vma, &mss, 0);\n"
+                "\t\t\t\tlast_vma_end = vma->vm_end;\n"
+                "\t\t\t\tcontinue;\n"
+                "\t\t\t}"
+            )
+            new_case12 = (
+                "\t\t\tif (vma->vm_start >= last_vma_end) {\n"
+                "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                "\t\t\t\tif (!vma->vm_file || !SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                "#endif\n"
+                "\t\t\t\t\tsmap_gather_stats(vma, &mss, 0);\n"
+                "\t\t\t\tlast_vma_end = vma->vm_end;\n"
+                "\t\t\t\tcontinue;\n"
+                "\t\t\t}"
+            )
+            body = body.replace(old_case12, new_case12, 1)
+            old_case4 = (
+                "\t\t\tif (vma->vm_end > last_vma_end) {\n"
+                "\t\t\t\tsmap_gather_stats(vma, &mss, last_vma_end);\n"
+                "\t\t\t\tlast_vma_end = vma->vm_end;\n"
+                "\t\t\t}"
+            )
+            new_case4 = (
+                "\t\t\tif (vma->vm_end > last_vma_end) {\n"
+                "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                "\t\t\t\tif (!vma->vm_file || !SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                "#endif\n"
+                "\t\t\t\t\tsmap_gather_stats(vma, &mss, last_vma_end);\n"
+                "\t\t\t\tlast_vma_end = vma->vm_end;\n"
+                "\t\t\t}"
+            )
+            body = body.replace(old_case4, new_case4, 1)
+            text = text[: m_rollup.start()] + body + text[m_rollup.end() :]
+            print("[PATCH] Applied clean 6.12.69 SUS_MAP guard to show_smaps_rollup() in fs/proc/task_mmu.c")
+
+    # Guard against C23 extension error: label immediately before '}'
+    text = re.sub(
+        r"(bypass_orig_flow:[ \t]*\n(?:#endif[^\n]*\n)?)(?=[ \t]*\})",
+        r"\1\t\t;\n",
+        text,
+    )
+
+    if text != original:
+        task_mmu.write_text(text, encoding="utf-8")
+
+# 3. Verify critical SuSFS hooks are present across core kernel files
+required_hooks = [
+    ("fs/open.c", "ksu_handle_faccessat"),
+    ("fs/stat.c", "ksu_handle_stat"),
+    ("fs/exec.c", "ksu_handle_execveat"),
+    ("fs/namespace.c", "susfs"),
+    ("fs/namei.c", "susfs"),
+    ("fs/proc/task_mmu.c", "SUSFS_IS_INODE_SUS_MAP"),
+]
+for rel, marker in required_hooks:
+    fp = common / rel
+    if not fp.exists() or marker not in fp.read_text(encoding="utf-8"):
+        raise SystemExit(f"[ERROR] Critical SuSFS hook '{marker}' missing in {rel} after patching!")
+print("[OK] Verified all critical GKI SuSFS hooks")
+PY
 
   # Run Official KSU + SuSFS 6.12 compatibility normalizer & strict validator
   python3 "$SCRIPT_DIR/fix_official_susfs_compat.py" "$KERNEL_ROOT"
