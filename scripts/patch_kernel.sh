@@ -327,34 +327,15 @@ if [ "$ENABLE_BBG" = "true" ]; then
   echo "[INFO] Baseband-guard HEAD=${BBG_SHA:-unknown}"
   set_config_y CONFIG_BBG
 
-  # Insert baseband_guard into security/Kconfig LSM default order
+  # Insert baseband_guard into ALL default lines inside security/Kconfig's `config LSM` block
   SEC_KCONFIG="$KERNEL_ROOT/common/security/Kconfig"
-  python3 - "$SEC_KCONFIG" <<'PY'
-from pathlib import Path
-import re
-import sys
-
-path = Path(sys.argv[1])
-text = path.read_text(encoding="utf-8")
-if "baseband_guard" in text:
-    print("[OK] security/Kconfig already lists baseband_guard in LSM order")
-    raise SystemExit(0)
-
-pattern = re.compile(r'(config LSM\b.*?default\s+")([^"]+)(")', re.S)
-match = pattern.search(text)
-if not match:
-    raise SystemExit(f"Could not find config LSM default string in {path}")
-
-lsm_list = match.group(2)
-if "selinux" in lsm_list:
-    new_lsm = lsm_list.replace("selinux", "selinux,baseband_guard", 1)
-else:
-    new_lsm = f"{lsm_list},baseband_guard"
-
-updated = text[:match.start(2)] + new_lsm + text[match.end(2):]
-path.write_text(updated, encoding="utf-8")
-print(f"[PATCH] Updated LSM order in {path}: {new_lsm}")
-PY
+  sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' "$SEC_KCONFIG"
+  if ! grep -A 15 '^config LSM$' "$SEC_KCONFIG" | grep -q 'baseband_guard'; then
+    echo "[ERROR] Failed to inject baseband_guard into config LSM in $SEC_KCONFIG" >&2
+    exit 1
+  fi
+  echo "[PATCH] Updated all config LSM defaults in $SEC_KCONFIG:"
+  grep -A 12 '^config LSM$' "$SEC_KCONFIG" | grep -E '^[[:space:]]*default' || true
 else
   echo "=== [3/7] Baseband-guard disabled, skipping ==="
 fi
