@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "last_build_utc": "2026-12-13T20:37:42Z",
-  "last_release_tag": "myron-20261213-ksu32772",
+  "last_build_utc": "2026-12-20T23:31:02Z",
+  "last_release_tag": "myron-20261220-ksu32775",
   "kernel_release": "6.12.69-android16-6-g0a1dc0413ec7-ab16271006-4k",
-  "ksu_version": "32772",
+  "ksu_version": "32775",
   "susfs_version": "v2.4.0",
   "upstreams": {
     "gki_manifest": {
@@ -12,11 +12,11 @@
     },
     "kernelsu": {
       "branch": "main",
-      "sha": "64b69190d1afabf23262391cb55149ce078904ff"
+      "sha": "aa2bf79f14b2ccb416f6e9cf5cc7ff3d76210e15"
     },
     "susfs4ksu": {
       "branch": "gki-android16-6.12",
-      "sha": "d76cbfa9b467183868bccb0dc7e202e6eefb4327"
+      "sha": "89d77f3575e626ee6ad9f820de5b8ee24ca87951"
     },
     "baseband_guard": {
       "branch": "main",
