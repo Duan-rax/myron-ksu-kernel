@@ -1095,6 +1095,14 @@ def validate_official_selinux_hide_exports(text: str, path: Path) -> None:
     if stale:
         raise SystemExit(f"{path} still has static SELinux hide exports: {stale}")
 
+    if (
+        "ksu_resolve_symbol_for_functable_hook(" in text
+        or "find_kernel_symbol_exact(" in text
+    ) and '#include "infra/symbol_resolver.h"' not in text:
+        raise SystemExit(
+            f"{path} calls symbol_resolver helpers without including infra/symbol_resolver.h"
+        )
+
 
 def patch_official_selinux_hide(ksu_dir: Path) -> bool:
     path = ksu_dir / "feature/selinux_hide.c"
@@ -1104,6 +1112,16 @@ def patch_official_selinux_hide(ksu_dir: Path) -> bool:
     text = path.read_text(encoding="utf-8")
     original = text
     text = ensure_official_selinux_hide_exports(text, path)
+
+    # Guard against partial 10_enable_susfs_for_ksu.patch rejects where hunk #1
+    # strips `#include "infra/symbol_resolver.h"` while later hunks leaving
+    # symbol_resolver calls intact fail to apply.
+    if (
+        "ksu_resolve_symbol_for_functable_hook(" in text
+        or "find_kernel_symbol_exact(" in text
+    ) and '#include "infra/symbol_resolver.h"' not in text:
+        text = ensure_include(text, '#include "infra/symbol_resolver.h"', '#include "selinux_hide.h"\n')
+        print(f"[PATCH] Restored infra/symbol_resolver.h include in {path}")
 
     dump_is_pointer = re.search(r"\(\s*\*\s*security_dump_masked_av_fn\s*\)", text) is not None
     compute_is_pointer = re.search(r"\(\s*\*\s*context_struct_compute_av_fn\s*\)", text) is not None
